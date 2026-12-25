@@ -41,10 +41,8 @@
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
-#include <sys/time.h>
 #include <stdarg.h>
 #include <limits.h>
-#include <math.h>
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -70,8 +68,6 @@
 #include "lwip/ip4_addr.h"
 
 #include "gms.h"
-#include "gms_ota.h"
-#include "gms_calc.h"
 
 /* =====================================================
    HARDWARE CONFIGURATION
@@ -126,11 +122,6 @@ static esp_mqtt_client_handle_t s_mqtt_client = NULL;
 static volatile bool s_mqtt_connected = false;
 
 static bool s_mqtt_started = false;
-static esp_mqtt_client_handle_t s_mqtt2_client = NULL;
-static volatile bool s_mqtt2_connected = false;
-static bool s_mqtt2_started = false;
-static bool s_ntp_ready = false;
-static char s_mqtt2_uri[150];
 static bool s_sntp_started = false;
 
 static i2c_master_dev_handle_t s_ads;
@@ -144,74 +135,6 @@ static portMUX_TYPE s_data_lock =
     portMUX_INITIALIZER_UNLOCKED;
 
 static gms_measurement_t s_last;
-
-/* SENSOR BENCH TEST ONLY: one selected channel with virtual mA.
-   No physical 4-20mA output, no relay or actuator interaction.
-   Volatile: OFF after reset, auto-expires after 120 seconds. */
-#define SENSOR_TEST_DURATION_US (120LL * 1000000LL)
-static portMUX_TYPE s_sensor_test_lock = portMUX_INITIALIZER_UNLOCKED;
-static int64_t s_sensor_test_end_us = 0;
-static int s_sensor_test_channel = -1;
-static float s_sensor_test_ma = 0.0f;
-
-bool gms_sensor_test_start(int channel, float ma)
-{
-    if (channel < 0 || channel >= GMS_SENSOR_COUNT ||
-        !isfinite(ma) || ma < 0.0f || ma > 24.0f) return false;
-    int64_t end_us = esp_timer_get_time() + SENSOR_TEST_DURATION_US;
-    portENTER_CRITICAL(&s_sensor_test_lock);
-    s_sensor_test_channel = channel;
-    s_sensor_test_ma = ma;
-    s_sensor_test_end_us = end_us;
-    portEXIT_CRITICAL(&s_sensor_test_lock);
-    ESP_LOGW(TAG, "BENCH SENSOR TEST START channel=%d virtual=%.3f mA (120s)",
-             channel, (double)ma);
-    return true;
-}
-
-void gms_sensor_test_stop(void)
-{
-    portENTER_CRITICAL(&s_sensor_test_lock);
-    s_sensor_test_end_us = 0;
-    s_sensor_test_channel = -1;
-    s_sensor_test_ma = 0.0f;
-    portEXIT_CRITICAL(&s_sensor_test_lock);
-    ESP_LOGW(TAG, "BENCH SENSOR TEST STOP; hardware ADC values restored");
-}
-
-bool gms_sensor_test_snapshot(int *channel, float *ma, uint32_t *remaining_s)
-{
-    const int64_t now = esp_timer_get_time();
-    int64_t end;
-    int ch;
-    float val;
-    portENTER_CRITICAL(&s_sensor_test_lock);
-    end = s_sensor_test_end_us;
-    if (end > 0 && now >= end) {
-        s_sensor_test_end_us = 0;
-        s_sensor_test_channel = -1;
-        end = 0;
-    }
-    ch = s_sensor_test_channel;
-    val = s_sensor_test_ma;
-    portEXIT_CRITICAL(&s_sensor_test_lock);
-    const bool active = end > now && ch >= 0 && ch < GMS_SENSOR_COUNT;
-    if (channel) *channel = active ? ch : -1;
-    if (ma) *ma = active ? val : 0.0f;
-    if (remaining_s) *remaining_s = active
-        ? (uint32_t)((end - now + 999999LL) / 1000000LL) : 0u;
-    return active;
-}
-
-static const char *sensor_test_channel_name(int channel)
-{
-    switch (channel) {
-        case GMS_SENSOR_TEMP: return "temperature_A0";
-        case GMS_SENSOR_LEVEL: return "level_A2";
-        case GMS_SENSOR_PRESSURE: return "pressure_A3";
-        default: return "none";
-    }
-}
 
 static char s_ap_name[40];
 static char s_mqtt_uri[150];
@@ -798,8 +721,6 @@ bool gms_wifi_online(void) {
         );
 }
 
-bool gms_mqtt2_online(void) { return s_mqtt2_connected; }
-
 bool gms_mqtt_online(void) {
 
     return s_mqtt_connected;
@@ -891,7 +812,6 @@ static void wifi_events(
         event_id == WIFI_EVENT_STA_DISCONNECTED
     ) {
         s_mqtt_connected = false;
-        s_mqtt2_connected = false;
 
         xEventGroupClearBits(
             s_wifi_events,
@@ -1521,59 +1441,7 @@ static void mqtt_start_stored_config(void) {
 }
 
 /* =====================================================
-   MQTT 2 - Mastify (plain MQTT, bench-test only).
-   Client kedua tidak mengambil alih koneksi ThingsBoard.
-   ===================================================== */
-static void mqtt2_event(void *arg, esp_event_base_t base, int32_t id, void *data)
-{
-    (void)arg; (void)base; (void)data;
-    switch ((esp_mqtt_event_id_t)id) {
-        case MQTT_EVENT_CONNECTED:
-            s_mqtt2_connected = true;
-            ESP_LOGI(TAG, "MASTIFY MQTT 2 CONNECTED");
-            break;
-        case MQTT_EVENT_DISCONNECTED:
-            s_mqtt2_connected = false;
-            ESP_LOGW(TAG, "MASTIFY MQTT 2 disconnected");
-            break;
-        case MQTT_EVENT_ERROR:
-            ESP_LOGW(TAG, "MASTIFY MQTT 2 connection error");
-            break;
-        case MQTT_EVENT_PUBLISHED:
-            ESP_LOGI(TAG, "MASTIFY MQTT 2 published");
-            break;
-        default: break;
-    }
-}
-
-static void mqtt2_start_stored_config(void)
-{
-    if (!gms_mqtt2_settings.enabled || !gms_mqtt2_settings.token[0]) return;
-    snprintf(s_mqtt2_uri, sizeof(s_mqtt2_uri), "mqtt://%s:%u",
-             gms_mqtt2_settings.host, (unsigned)gms_mqtt2_settings.port);
-    const esp_mqtt_client_config_t cfg = {
-        .broker = {.address.uri = s_mqtt2_uri},
-        .credentials = {.username = gms_mqtt2_settings.token},
-        .session = {.keepalive = 60}
-    };
-    s_mqtt2_client = esp_mqtt_client_init(&cfg);
-    if (!s_mqtt2_client) {
-        ESP_LOGE(TAG, "MASTIFY MQTT 2 init failed");
-        return;
-    }
-    esp_err_t err = esp_mqtt_client_register_event(
-        s_mqtt2_client, ESP_EVENT_ANY_ID, mqtt2_event, NULL);
-    if (err == ESP_OK) err = esp_mqtt_client_start(s_mqtt2_client);
-    if (err == ESP_OK) {
-        s_mqtt2_started = true;
-        ESP_LOGI(TAG, "MASTIFY MQTT 2 starting");
-    } else {
-        ESP_LOGE(TAG, "MASTIFY MQTT 2 start failed: %s", esp_err_to_name(err));
-    }
-}
-
-/* =====================================================
-    MQTT NETWORK TASK
+   MQTT NETWORK TASK
    ===================================================== */
 
 static void mqtt_network_task(
@@ -1583,13 +1451,21 @@ static void mqtt_network_task(
 
     for (;;) {
 
-        if (gms_wifi_online()) {
-            if (!s_ntp_ready) s_ntp_ready = sync_ntp();
-            if (s_ntp_ready) {
-                if (!s_mqtt_started && gms_settings.mqtt_token[0])
-                    mqtt_start_stored_config();
-                if (!s_mqtt2_started && gms_mqtt2_settings.enabled)
-                    mqtt2_start_stored_config();
+        if (
+            gms_wifi_online() &&
+            !s_mqtt_started
+        ) {
+
+            if (sync_ntp()) {
+
+                mqtt_start_stored_config();
+
+            } else {
+
+                ESP_LOGW(
+                    TAG,
+                    "NTP unavailable"
+                );
             }
         }
 
@@ -1652,504 +1528,327 @@ static bool loop_in_service_range(
 }
 
 /* =====================================================
-   USER-DEFINED SCALING AND ALARM EVALUATION
-   0 ERROR | 1 NORMAL | 2 WARNING | 3 CRITICAL | 4 OUT_OF_RANGE
-   ===================================================== */
-
-static uint8_t sensor_alarm(analog_value_t v,
-                            const gms_sensor_config_t *cfg,
-                            float *scaled)
-{
-    *scaled = 0.0f;
-    if (!loop_in_service_range(v) || !cfg) return 0;
-
-    float value = gms_sensor_scale(v.ma, cfg);
-    if (!isfinite(value)) return 0;
-    *scaled = value;
-
-    // Out-of-range is not a normal threshold condition.
-    if (v.ma < cfg->input_min_ma || v.ma > cfg->input_max_ma)
-        return 4;
-    if (value <= cfg->critical_low || value >= cfg->critical_high)
-        return 3;
-    if (value <= cfg->warning_low || value >= cfg->warning_high)
-        return 2;
-    return 1;
-}
-
-static const char *sensor_alarm_text(uint8_t alarm)
-{
-    switch (alarm) {
-        case 1: return "NORMAL";
-        case 2: return "WARNING";
-        case 3: return "CRITICAL";
-        case 4: return "OUT_OF_RANGE";
-        default: return "SENSOR_ERROR";
-    }
-}
-
-/* =====================================================
    MQTT TELEMETRY PUBLISH
    ===================================================== */
 
-static void publish(const gms_measurement_t *s)
-{
-    if (!s_mqtt_connected || !s_mqtt_client || !s) return;
-    char json[1500] = {0};
-    size_t used = 0;
-
-    json_add(json, sizeof(json), &used,
-        "{\"device\":\"GMS-001\",\"bench_mode\":true,"
-        "\"temp_adc_ok\":%s,\"level_adc_ok\":%s,\"pressure_adc_ok\":%s,"
-        "\"temp_loop_ok\":%s,\"level_loop_ok\":%s,\"pressure_loop_ok\":%s,"
-        "\"ewig_modbus_ok\":%s,\"ewig_measurement_valid\":false",
-        s->adc_ok[0] ? "true" : "false",
-        s->adc_ok[1] ? "true" : "false",
-        s->adc_ok[2] ? "true" : "false",
-        s->loop_ok[0] ? "true" : "false",
-        s->loop_ok[1] ? "true" : "false",
-        s->loop_ok[2] ? "true" : "false",
-        s->ewig_ok ? "true" : "false");
-
-    const char *keys[3] = {"temp", "level", "pressure"};
-    const char *scaled_keys[3] = {"temp_c", "level_percent", "pressure_bar"};
-    for (int i = 0; i < 3; ++i) {
-        json_add(json, sizeof(json), &used,
-            ",\"%s_status\":\"%s\"", keys[i], sensor_alarm_text(s->alarm[i]));
-        if (s->adc_ok[i]) {
-            json_add(json, sizeof(json), &used,
-                ",\"%s_voltage\":%.4f,\"%s_ma\":%.3f",
-                keys[i], s->volts[i], keys[i], s->ma[i]);
-        }
-        if (s->alarm[i] >= 1 && s->alarm[i] <= 3) {
-            json_add(json, sizeof(json), &used,
-                ",\"%s\":%.3f", scaled_keys[i], s->scaled[i]);
-        }
-    }
-    // Explicit test source markers on EVERY telemetry message, including STOP.
-    json_add(json, sizeof(json), &used,
-        ",\"pressure_calibrated\":false,"
-        "\"sensor_test_active\":%s,\"sensor_test_channel\":\"%s\","
-        "\"sensor_test_real_ma\":%.3f,\"sensor_test_virtual_ma\":%.3f,"
-        "\"pressure_fault_test_active\":%s,\"pressure_real_ma\":%.3f",
-        s->sensor_test_active ? "true" : "false",
-        sensor_test_channel_name(s->sensor_test_channel),
-        s->sensor_test_active ? s->sensor_real_ma[s->sensor_test_channel] : 0.0f,
-        s->sensor_test_active ? s->sensor_test_ma : 0.0f,
-        s->pressure_fault_test_active ? "true" : "false", s->pressure_real_ma);
-    if (s->ewig_ok) {
-        json_add(json, sizeof(json), &used,
-            ",\"ewig_raw_r09\":%u,\"ewig_raw_r10\":%u",
-            (unsigned)s->ewig_raw[0], (unsigned)s->ewig_raw[1]);
-    }
-    json_add(json, sizeof(json), &used, "}");
-    if (used >= sizeof(json)) {
-        ESP_LOGE(TAG, "JSON buffer overflow prevented");
+static void publish(
+    analog_value_t t,
+    analog_value_t l,
+    analog_value_t p,
+    bool ewig,
+    const uint16_t *regs
+) {
+    if (
+        !s_mqtt_connected ||
+        !s_mqtt_client
+    ) {
         return;
     }
-    int mid = esp_mqtt_client_publish(s_mqtt_client, GMS_TOPIC_TELEMETRY,
-                                      json, 0, 1, 0);
-    if (mid >= 0) ESP_LOGI(TAG, "MQTT TX ID=%d", mid);
+
+    char json[1200] = {0};
+
+    size_t u = 0;
+
+    json_add(
+        json,
+        sizeof(json),
+        &u,
+        "{\"device\":\"GMS-001\","
+        "\"bench_mode\":true,"
+        "\"temp_adc_ok\":%s,"
+        "\"level_adc_ok\":%s,"
+        "\"pressure_adc_ok\":%s,"
+        "\"temp_loop_ok\":%s,"
+        "\"level_loop_ok\":%s,"
+        "\"pressure_loop_ok\":%s,"
+        "\"ewig_modbus_ok\":%s,"
+        "\"ewig_measurement_valid\":false",
+
+        t.ok ? "true" : "false",
+        l.ok ? "true" : "false",
+        p.ok ? "true" : "false",
+
+        loop_in_service_range(t)
+            ? "true" : "false",
+
+        loop_in_service_range(l)
+            ? "true" : "false",
+
+        loop_in_service_range(p)
+            ? "true" : "false",
+
+        ewig ? "true" : "false"
+    );
+
+    /* TEMPERATURE */
+
+    if (loop_in_service_range(t)) {
+
+        json_add(
+            json,
+            sizeof(json),
+            &u,
+            ",\"temp_voltage\":%.4f,"
+            "\"temp_ma\":%.3f,"
+            "\"temp_percent\":%.2f",
+
+            t.voltage,
+            t.ma,
+            (t.ma - 4.0f) * 6.25f
+        );
+    }
+
+    /* LEVEL */
+
+    if (loop_in_service_range(l)) {
+
+        json_add(
+            json,
+            sizeof(json),
+            &u,
+            ",\"level_voltage\":%.4f,"
+            "\"level_ma\":%.3f,"
+            "\"level_percent\":%.2f",
+
+            l.voltage,
+            l.ma,
+            (l.ma - 4.0f) * 6.25f
+        );
+    }
+
+    /* PRESSURE */
+
+    if (loop_in_service_range(p)) {
+
+        float bar =
+            (p.ma - 4.0f) *
+            10.0f / 16.0f;
+
+        if (bar < 0.0f) {
+            bar = 0.0f;
+        }
+
+        if (bar > 10.0f) {
+            bar = 10.0f;
+        }
+
+        json_add(
+            json,
+            sizeof(json),
+            &u,
+            ",\"pressure_voltage\":%.4f,"
+            "\"pressure_ma\":%.3f,"
+            "\"pressure_bar\":%.3f,"
+            "\"pressure_calibrated\":false",
+
+            p.voltage,
+            p.ma,
+            bar
+        );
+    }
+
+    /* EWIG RAW */
+
+    if (ewig && regs) {
+
+        json_add(
+            json,
+            sizeof(json),
+            &u,
+            ",\"ewig_raw_r09\":%u,"
+            "\"ewig_raw_r10\":%u",
+
+            regs[0],
+            regs[1]
+        );
+    }
+
+    json_add(
+        json,
+        sizeof(json),
+        &u,
+        "}"
+    );
+
+    if (u >= sizeof(json)) {
+
+        ESP_LOGE(
+            TAG,
+            "JSON buffer overflow prevented"
+        );
+
+        return;
+    }
+
+    int mid = esp_mqtt_client_publish(
+        s_mqtt_client,
+        GMS_TOPIC_TELEMETRY,
+        json,
+        0,
+        1,
+        0
+    );
+
+    if (mid >= 0) {
+
+        ESP_LOGI(
+            TAG,
+            "MQTT TX ID=%d",
+            mid
+        );
+    }
 }
 
 /* =====================================================
-   Mastify payload sesuai schema ts + values.
-   Level HDL300: 4-20 mA = 0-5 m (0-5000 mm).
-   EWIG: diagnostic only (Modbus status + raw R09/R10), NOT V/A/W.
-   ===================================================== */
-static void publish_mastify(const gms_measurement_t *s)
-{
-    if (!s || !s_mqtt2_connected || !s_mqtt2_client) return;
-    struct timeval tv;
-    gettimeofday(&tv, NULL);
-    int64_t ms = (int64_t)tv.tv_sec * 1000 + tv.tv_usec / 1000;
-    if (ms < 1700000000000LL) {
-        ESP_LOGW(TAG, "MASTIFY skipped: system time not synchronized");
-        return;
-    }
-    char json[1700] = {0};
-    size_t used = 0;
-    json_add(json, sizeof(json), &used,
-             "{\"ts\":%" PRId64 ",\"values\":{", ms);
-    bool first = true;
-    const char *ma_keys[3] = {"ai2_ma", "ai3_ma", "ai1_ma"};
-    const char *st_keys[3] = {"ai2_st", "ai3_st", "ai1_st"};
-    for (int i = 0; i < 3; ++i) {
-        if (!s->adc_ok[i] || !isfinite(s->ma[i])) continue;
-        json_add(json, sizeof(json), &used,
-                 "%s\"%s\":%.3f", first ? "" : ",", ma_keys[i], s->ma[i]);
-        first = false;
-        const char *status = s->ma[i] < 3.8f ? "FAULT_LOW" :
-                             s->ma[i] > 20.5f ? "FAULT_HIGH" : "OK";
-        json_add(json, sizeof(json), &used, ",\"%s\":\"%s\"", st_keys[i], status);
-    }
-    if (s->alarm[GMS_SENSOR_TEMP] >= 1 && s->alarm[GMS_SENSOR_TEMP] <= 3) {
-        json_add(json, sizeof(json), &used,
-                 "%s\"engine_temp_c\":%.3f", first ? "" : ",", s->scaled[GMS_SENSOR_TEMP]);
-        first = false;
-    }
-    if (s->alarm[GMS_SENSOR_PRESSURE] >= 1 && s->alarm[GMS_SENSOR_PRESSURE] <= 3) {
-        json_add(json, sizeof(json), &used,
-                 "%s\"oil_press_bar\":%.3f", first ? "" : ",", s->scaled[GMS_SENSOR_PRESSURE]);
-        first = false;
-    }
-    // Level A2: configured engineering value is percent (0-100%).
-    // The HDL300 physical range reported for this bench is 0-5 m.
-    // Do not emit engineering values when current is invalid/out-of-range.
-    if (s->alarm[GMS_SENSOR_LEVEL] >= 1 && s->alarm[GMS_SENSOR_LEVEL] <= 3 &&
-        isfinite(s->scaled[GMS_SENSOR_LEVEL]) &&
-        s->scaled[GMS_SENSOR_LEVEL] >= 0.0f &&
-        s->scaled[GMS_SENSOR_LEVEL] <= 100.0f) {
-        float level_mm = 0.0f, level_pct = 0.0f;
-        if (gms_tank_measure(s->ma[GMS_SENSOR_LEVEL], &level_mm, &level_pct, NULL)) {
-            json_add(json, sizeof(json), &used,
-                     "%s\"level_percent\":%.3f,\"fuel_level_mm\":%.3f",
-                     first ? "" : ",", (double)level_pct, (double)level_mm);
-            first = false;
-        }
-    }
-    // EWIG diagnostic telemetry, NOT validated electrical measurements.
-    json_add(json, sizeof(json), &used,
-             "%s\"ewig_modbus_ok\":%s", first ? "" : ",",
-             s->ewig_ok ? "true" : "false");
-    first = false;
-    if (s->ewig_ok) {
-        json_add(json, sizeof(json), &used,
-                 ",\"ewig_raw_r09\":%u,\"ewig_raw_r10\":%u",
-                 (unsigned)s->ewig_raw[0], (unsigned)s->ewig_raw[1]);
-    }
-    /* Source marker is published on every message to clear stale demo state.
-       Consumer must HIDE all synthetic keys when sim_active=false. */
-    gms_bench_data_t b = {0};
-    gms_bench_snapshot(&b);
-    json_add(json, sizeof(json), &used,
-             ",\"sim_active\":%s,\"sim_source\":\"BENCH_SIMULATION\"",
-             b.active ? "true" : "false");
-    if (b.active) {
-        const char *states[] = {"STOPPED","STARTING","RUNNING","STOPPING","FAULT"};
-        int st = b.state >= 0 && b.state <= 4 ? b.state : 0;
-        json_add(json, sizeof(json), &used,
-                 ",\"engine_state\":\"%s\",\"run_hours\":%.6f,"
-                 "\"maint_due_h\":%.3f,\"sim_service_status\":\"%s\"",
-                 states[st], b.run_hours, b.maint_due_h, b.service_status);
-        json_add(json, sizeof(json), &used,
-                 ",\"rpm_calc\":%.1f,\"battery_v\":%.2f,\"freq_hz\":%.2f,"
-                 "\"load_pct\":%.2f,\"v_l1\":%.2f,\"v_l2\":%.2f,\"v_l3\":%.2f,"
-                 "\"v_l12\":%.2f,\"v_l23\":%.2f,\"v_l31\":%.2f,"
-                 "\"i_l1\":%.2f,\"i_l2\":%.2f,\"i_l3\":%.2f,"
-                 "\"p_kw\":%.2f,\"q_kvar\":%.2f,\"s_kva\":%.2f,\"pf\":%.3f,"
-                 "\"sim_fuel_est_l\":%.3f",
-                 b.rpm_calc, b.battery_v, b.freq_hz, b.load_pct,
-                 b.v_l1, b.v_l2, b.v_l3, b.v_l12, b.v_l23, b.v_l31,
-                 b.i_l1, b.i_l2, b.i_l3, b.p_kw, b.q_kvar, b.s_kva, b.pf,
-                 b.fuel_est_l);
-    } else {
-        /* Real hardware metrics dari FSM dan kalkulasi 3-fasa */
-        gms_derived_metrics_t m = {0};
-        gms_calc_get_metrics(&m);
-        json_add(json, sizeof(json), &used,
-                 ",\"engine_state\":\"%s\",\"run_hours\":%.4f,"
-                 "\"maint_due_h\":%.2f,\"rpm_calc\":%.1f,"
-                 "\"load_pct\":%.2f,\"s_kva\":%.2f,"
-                 "\"v_unbal_pct\":%.2f,\"i_unbal_pct\":%.2f,"
-                 "\"e_kwh_calc\":%.2f",
-                 m.state_str, m.run_hours,
-                 m.maint_due_h, m.rpm_calc,
-                 m.load_pct, m.s_kva,
-                 m.v_unbal_pct, m.i_unbal_pct,
-                 m.e_kwh_calc);
-    }
-    /* Mark source on every MQTT message, including after STOP/expiry.
-       Asri/Vercel MUST distinguish BENCH_TEST vs REAL and check timestamps. */
-    json_add(json, sizeof(json), &used,
-             ",\"sensor_test_active\":%s,\"sensor_test_channel\":\"%s\","
-             "\"sensor_test_real_ma\":%.3f,\"sensor_test_virtual_ma\":%.3f,"
-             "\"fault_test_active\":%s,\"fault_test_sensor\":\"%s\","
-             "\"fault_test_real_ma\":%.3f",
-             s->sensor_test_active ? "true" : "false",
-             sensor_test_channel_name(s->sensor_test_channel),
-             s->sensor_test_active ? s->sensor_real_ma[s->sensor_test_channel] : 0.0f,
-             s->sensor_test_active ? s->sensor_test_ma : 0.0f,
-             s->pressure_fault_test_active ? "true" : "false",
-             s->pressure_fault_test_active ? "pressure_A3" : "none",
-             s->pressure_real_ma);
-    if (first) return; // Schema requires at least one value.
-    json_add(json, sizeof(json), &used, "}}");
-    if (used >= sizeof(json)) {
-        ESP_LOGE(TAG, "MASTIFY JSON overflow");
-        return;
-    }
-    int mid = esp_mqtt_client_publish(s_mqtt2_client, GMS_TOPIC_TELEMETRY,
-                                      json, 0, 1, 0);
-    if (mid >= 0) ESP_LOGI(TAG, "MASTIFY MQTT 2 TX ID=%d", mid);
-}
-
-/* =====================================================
-   FREERTOS MULTI-TASK & DUAL-CORE ARCHITECTURE (TABEL 3 TA)
+   SENSOR TELEMETRY TASK
    ===================================================== */
 
-/* -----------------------------------------------------
-   CORE 0: DETERMINISTIK & PROTEKSI KESELAMATAN LOKAL
-   ----------------------------------------------------- */
-
-/*
- * Task Safety (Prioritas 10, Core 0, Periodik 100 ms)
- * Mengevaluasi batas kritis (Critical) secara lokal.
- * Debounce filter 300 ms (3 siklus berturut-turut).
- * Anggaran respon cut-off <= 520 ms (< 1 detik).
- */
-static void task_safety(void *arg) {
+static void telemetry_task(
+    void *arg
+) {
     (void)arg;
-    uint8_t debounce_count = 0;
-    bool cutoff_active = false;
-
-    ESP_LOGI(TAG, "task_safety started on Core %d (Prio %d)",
-             xPortGetCoreID(), (int)uxTaskPriorityGet(NULL));
 
     for (;;) {
+
+        /* ADS1115 CHANNEL MAPPING */
+
+        analog_value_t t =
+            read_analog(0);
+
+        analog_value_t l =
+            read_analog(2);
+
+        analog_value_t p =
+            read_analog(3);
+
+        /* EWIG */
+
+        uint16_t regs[EWIG_REG_COUNT] = {0};
+
+        bool ewig =
+            ewig_read_raw(regs);
+
+        /* SNAPSHOT */
+
         gms_measurement_t s = {0};
-        gms_get_snapshot(&s);
 
-        bool critical_detected = false;
-        if (s.alarm[GMS_SENSOR_TEMP] == GMS_ALARM_CRITICAL ||
-            s.alarm[GMS_SENSOR_PRESSURE] == GMS_ALARM_CRITICAL) {
-            critical_detected = true;
-        }
-
-        if (critical_detected) {
-            if (debounce_count < 3) {
-                debounce_count++;
-            }
-            if (debounce_count >= 3 && !cutoff_active) {
-                cutoff_active = true;
-                ESP_LOGE(TAG, "[SAFETY CUT-OFF TRIGGERED] Anomali kritis lokal terdeteksi! Temp alarm=%d, Pressure alarm=%d (Respon <= 520 ms)",
-                         s.alarm[GMS_SENSOR_TEMP], s.alarm[GMS_SENSOR_PRESSURE]);
-                /* Read-only bench mode: interkoneksi ke GPIO kontaktor fisik diaktifkan saat uji beban */
-            }
-        } else {
-            debounce_count = 0;
-            if (cutoff_active) {
-                cutoff_active = false;
-                ESP_LOGI(TAG, "[SAFETY CUT-OFF NORMAL] Parameter mesin kembali aman.");
-            }
-        }
-
-        vTaskDelay(pdMS_TO_TICKS(100));
-    }
-}
-
-/*
- * Task Sensor (Prioritas 5, Core 0, Periodik 200 ms)
- * Membaca konversi ADC 16-bit ADS1115 via I2C (A0 Suhu, A2 Level, A3 Tekanan).
- * Filter median-5, deteksi zona NAMUR NE43, evaluasi batas scaling & alarm.
- */
-static void task_sensor(void *arg) {
-    (void)arg;
-    uint32_t log_cycle = 0;
-
-    ESP_LOGI(TAG, "task_sensor started on Core %d (Prio %d)",
-             xPortGetCoreID(), (int)uxTaskPriorityGet(NULL));
-
-    for (;;) {
-        analog_value_t t = read_analog(0);
-        analog_value_t l = read_analog(2);
-        analog_value_t p = read_analog(3);
-
-        analog_value_t values[] = { t, l, p };
-        float real_ma[GMS_SENSOR_COUNT];
-        float real_voltage[GMS_SENSOR_COUNT];
-        for (int i = 0; i < GMS_SENSOR_COUNT; ++i) {
-            real_ma[i] = values[i].ma;
-            real_voltage[i] = values[i].voltage;
-        }
-
-        int test_ch = -1;
-        float test_ma = 0.0f;
-        uint32_t test_rem = 0;
-        bool test_act = gms_sensor_test_snapshot(&test_ch, &test_ma, &test_rem);
-        if (test_act && test_ch >= 0 && test_ch < GMS_SENSOR_COUNT) {
-            values[test_ch].ok = true;
-            values[test_ch].ma = test_ma;
-            values[test_ch].voltage = test_ma * SHUNT_OHMS / 1000.0f;
-            values[test_ch].raw = (int16_t)lroundf(values[test_ch].voltage / 0.0000625f);
-        }
-
-        gms_sensor_settings_t settings;
-        gms_sensor_get_settings(&settings);
-        const gms_sensor_config_t *cfg[3] = {
-            &settings.temperature, &settings.level, &settings.pressure
+        analog_value_t values[] = {
+            t,
+            l,
+            p
         };
 
-        float scaled[GMS_SENSOR_COUNT] = {0};
-        uint8_t alarm[GMS_SENSOR_COUNT] = {0};
-        for (int i = 0; i < 3; ++i) {
-            alarm[i] = sensor_alarm(values[i], cfg[i], &scaled[i]);
+        for (int i = 0; i < 3; i++) {
+
+            s.adc_ok[i] =
+                values[i].ok;
+
+            s.loop_ok[i] =
+                loop_in_service_range(
+                    values[i]
+                );
+
+            s.volts[i] =
+                values[i].voltage;
+
+            s.ma[i] =
+                values[i].ma;
+
+            s.raw[i] =
+                values[i].raw;
         }
 
-        if (alarm[GMS_SENSOR_LEVEL] >= 1 && alarm[GMS_SENSOR_LEVEL] <= 3) {
-            float tank_pct = 0.0f;
-            if (gms_tank_measure(values[GMS_SENSOR_LEVEL].ma, NULL, &tank_pct, NULL)) {
-                scaled[GMS_SENSOR_LEVEL] = tank_pct;
-                const gms_sensor_config_t *lc = &settings.level;
-                alarm[GMS_SENSOR_LEVEL] =
-                    tank_pct <= lc->critical_low || tank_pct >= lc->critical_high ? 3 :
-                    tank_pct <= lc->warning_low  || tank_pct >= lc->warning_high  ? 2 : 1;
-            } else {
-                alarm[GMS_SENSOR_LEVEL] = 0;
-            }
+        s.ewig_ok = ewig;
+
+        s.ewig_raw[0] = regs[0];
+        s.ewig_raw[1] = regs[1];
+
+        /* PRESSURE CALCULATION */
+
+        float bar =
+            (p.ma - 4.0f) *
+            10.0f / 16.0f;
+
+        if (!loop_in_service_range(p)) {
+            bar = 0.0f;
         }
 
-        /* Update shared snapshot thread-safe */
-        portENTER_CRITICAL(&s_data_lock);
-        for (int i = 0; i < GMS_SENSOR_COUNT; ++i) {
-            s_last.sensor_real_ma[i] = real_ma[i];
-            s_last.sensor_real_voltage[i] = real_voltage[i];
-            s_last.adc_ok[i] = values[i].ok;
-            s_last.loop_ok[i] = loop_in_service_range(values[i]);
-            s_last.volts[i] = values[i].voltage;
-            s_last.ma[i] = values[i].ma;
-            s_last.raw[i] = values[i].raw;
-            s_last.scaled[i] = scaled[i];
-            s_last.alarm[i] = alarm[i];
-        }
-        s_last.pressure_real_ma = p.ma;
-        s_last.pressure_real_voltage = p.voltage;
-        s_last.sensor_test_active = test_act;
-        s_last.sensor_test_channel = test_ch;
-        s_last.sensor_test_ma = test_ma;
-        s_last.sensor_test_remaining_s = test_rem;
-        s_last.pressure_fault_test_active = test_act && test_ch == GMS_SENSOR_PRESSURE;
-        s_last.pressure_fault_test_remaining_s = s_last.pressure_fault_test_active ? test_rem : 0;
-        s_last.pressure_bar = scaled[GMS_SENSOR_PRESSURE];
-        portEXIT_CRITICAL(&s_data_lock);
-
-        /* Cetak log setiap 2 detik (10 siklus * 200 ms) */
-        if (++log_cycle % 10 == 0) {
-            print_sensor("SUHU", 0, t);
-            print_sensor("LEVEL", 2, l);
-            print_sensor("PRESSURE", 3, p);
-            if (test_act) {
-                ESP_LOGW(TAG, "BENCH SENSOR TEST channel=%s virtual %.3fmA REAL %.3fmA, %us left",
-                         sensor_test_channel_name(test_ch),
-                         (double)test_ma,
-                         (double)real_ma[test_ch],
-                         (unsigned)test_rem);
-            }
+        if (bar < 0.0f) {
+            bar = 0.0f;
         }
 
-        vTaskDelay(pdMS_TO_TICKS(200));
-    }
-}
-
-/*
- * Task Modbus (Prioritas 4, Core 0, Periodik 500 ms)
- * Polling register meter daya digital Modbus RTU RS-485 via UART (EWIG STE96-3E).
- * Timeout 200 ms, retry logic.
- */
-static void task_modbus(void *arg) {
-    (void)arg;
-    uint32_t log_cycle = 0;
-
-    ESP_LOGI(TAG, "task_modbus started on Core %d (Prio %d)",
-             xPortGetCoreID(), (int)uxTaskPriorityGet(NULL));
-
-    for (;;) {
-        uint16_t regs[EWIG_REG_COUNT] = {0};
-        bool ewig = ewig_read_raw(regs);
-
-        portENTER_CRITICAL(&s_data_lock);
-        s_last.ewig_ok = ewig;
-        s_last.ewig_raw[0] = regs[0];
-        s_last.ewig_raw[1] = regs[1];
-        portEXIT_CRITICAL(&s_data_lock);
-
-        if (++log_cycle % 4 == 0) {
-            ESP_LOGI(TAG, "EWIG %s", ewig ? "MODBUS OK" : "NO RESPONSE");
+        if (bar > 10.0f) {
+            bar = 10.0f;
         }
 
-        vTaskDelay(pdMS_TO_TICKS(500));
-    }
-}
+        s.pressure_bar = bar;
 
-/* -----------------------------------------------------
-   CORE 1: JARINGAN, PENYIMPANAN FLASH, & KOMPUTASI
-   ----------------------------------------------------- */
+        s.uptime_ms =
+            (uint32_t)(
+                esp_timer_get_time() / 1000
+            );
 
-/*
- * Task State (Prioritas 6, Core 1, Periodik 1 s)
- * FSM operasi genset (STOPPED, STARTING, RUNNING, STOPPING, FAULT).
- * Uptime & akumulasi hour meter.
- */
-static void task_state(void *arg) {
-    (void)arg;
+        /* UPDATE SHARED DATA */
 
-    ESP_LOGI(TAG, "task_state started on Core %d (Prio %d)",
-             xPortGetCoreID(), (int)uxTaskPriorityGet(NULL));
+        portENTER_CRITICAL(
+            &s_data_lock
+        );
 
-    for (;;) {
-        uint32_t now_ms = (uint32_t)(esp_timer_get_time() / 1000);
+        s_last = s;
 
-        portENTER_CRITICAL(&s_data_lock);
-        s_last.uptime_ms = now_ms;
-        portEXIT_CRITICAL(&s_data_lock);
+        portEXIT_CRITICAL(
+            &s_data_lock
+        );
 
-        /* Evaluasi FSM status mesin genset, hour meter NVS, & kalkulasi turunan */
-        gms_measurement_t s = {0};
-        gms_get_snapshot(&s);
+        /* LOGGING */
 
-        bool crit = (s.alarm[GMS_SENSOR_TEMP] == GMS_ALARM_CRITICAL ||
-                     s.alarm[GMS_SENSOR_PRESSURE] == GMS_ALARM_CRITICAL);
+        print_sensor(
+            "SUHU",
+            0,
+            t
+        );
 
-        gms_calc_update_1s(220.0f, 220.0f, 220.0f,
-                           10.0f, 10.0f, 10.0f,
-                           6.0f, 50.0f,
-                           s.scaled[GMS_SENSOR_PRESSURE], crit);
+        print_sensor(
+            "LEVEL",
+            2,
+            l
+        );
 
-        vTaskDelay(pdMS_TO_TICKS(1000));
-    }
-}
+        print_sensor(
+            "PRESSURE",
+            3,
+            p
+        );
 
-/*
- * Task Publish (Prioritas 3, Core 1, Periodik 10 s RUNNING / 60 s STOPPED)
- * Memformat telemetri ke JSON batch dan mempublikasikan ke broker MQTT Mastify.
- */
-static void task_publish(void *arg) {
-    (void)arg;
+        ESP_LOGI(
+            TAG,
+            "EWIG %s",
+            ewig
+            ? "MODBUS OK"
+            : "NO RESPONSE"
+        );
 
-    ESP_LOGI(TAG, "task_publish started on Core %d (Prio %d)",
-             xPortGetCoreID(), (int)uxTaskPriorityGet(NULL));
+        /* MQTT */
 
-    for (;;) {
-        gms_measurement_t s = {0};
-        gms_get_snapshot(&s);
+        publish(
+            t,
+            l,
+            p,
+            ewig,
+            regs
+        );
 
-        publish(&s);
-        publish_mastify(&s);
+        uint32_t interval_ms =
+            (uint32_t)gms_settings.interval_s *
+            1000u;
 
-        /* Umpan balik status ke manajer swauji (Self-Test) OTA jika partisi baru aktif */
-        bool any_adc_ok = s.adc_ok[0] || s.adc_ok[1] || s.adc_ok[2];
-        gms_ota_self_test_feed(s_mqtt2_connected, any_adc_ok, s.ewig_ok);
-
-        uint32_t interval_ms = (uint32_t)gms_settings.interval_s * 1000u;
         if (interval_ms < 1000u) {
             interval_ms = 1000u;
         }
 
-        vTaskDelay(pdMS_TO_TICKS(interval_ms));
-    }
-}
-
-/*
- * Task Buffer (Prioritas 2, Core 1, Event-Driven)
- * Penyangga rekaman telemetri offline ke memori flash saat koneksi terputus.
- */
-static void task_buffer(void *arg) {
-    (void)arg;
-    ESP_LOGI(TAG, "task_buffer standby on Core %d (Prio %d)",
-             xPortGetCoreID(), (int)uxTaskPriorityGet(NULL));
-
-    for (;;) {
-        vTaskDelay(pdMS_TO_TICKS(5000));
+        vTaskDelay(
+            pdMS_TO_TICKS(interval_ms)
+        );
     }
 }
 
@@ -2166,19 +1865,23 @@ void app_main(void) {
 
     ESP_LOGW(
         TAG,
-        "FREERTOS DUAL-CORE INITIALIZED (CORE 0 SAFETY & CORE 1 NETWORK)"
+        "BENCH TEST MODE"
     );
 
     ESP_LOGW(
         TAG,
-        "BENCH TEST MODE - ADS1115 A0=TEMP A2=LEVEL A3=PRESSURE"
+        "NO RELAY CONTROL"
     );
 
-    /* VERIFIKASI PARTISI & JENDELA SWAUJI (SELF-TEST) OTA */
-    gms_ota_self_test_check();
+    ESP_LOGW(
+        TAG,
+        "ADS1115 A0=TEMP A2=LEVEL A3=PRESSURE"
+    );
 
-    /* INITIALIZE DERIVED METRICS & HOUR METER (NVS) */
-    gms_calc_init();
+    ESP_LOGW(
+        TAG,
+        "DO NOT CONNECT 24V DIRECTLY TO ADS1115"
+    );
 
     /* INITIALIZE CONFIGURATION */
 
@@ -2198,91 +1901,25 @@ void app_main(void) {
 
     gms_web_start();
 
-    /* =====================================================
-       CORE 0: DETERMINISTIK & KESELAMATAN (Tabel 3 TA)
-       ===================================================== */
+    /* START MQTT TASK */
 
-    xTaskCreatePinnedToCore(
-        task_safety,
-        "task_safety",
-        4096,
+    xTaskCreate(
+        mqtt_network_task,
+        "network_mqtt",
+        6144,
         NULL,
-        10,
-        NULL,
-        0
+        4,
+        NULL
     );
 
-    xTaskCreatePinnedToCore(
-        task_sensor,
-        "task_sensor",
-        4096,
+    /* START SENSOR TASK */
+
+    xTaskCreate(
+        telemetry_task,
+        "sensor_loop",
+        6144,
         NULL,
         5,
-        NULL,
-        0
-    );
-
-    xTaskCreatePinnedToCore(
-        task_modbus,
-        "task_modbus",
-        4096,
-        NULL,
-        4,
-        NULL,
-        0
-    );
-
-    /* =====================================================
-       CORE 1: JARINGAN, STORAGE & DATA (Tabel 3 TA)
-       ===================================================== */
-
-    xTaskCreatePinnedToCore(
-        task_state,
-        "task_state",
-        4096,
-        NULL,
-        6,
-        NULL,
-        1
-    );
-
-    xTaskCreatePinnedToCore(
-        mqtt_network_task,
-        "net_mqtt",
-        6144,
-        NULL,
-        4,
-        NULL,
-        1
-    );
-
-    xTaskCreatePinnedToCore(
-        task_publish,
-        "task_publish",
-        6144,
-        NULL,
-        3,
-        NULL,
-        1
-    );
-
-    xTaskCreatePinnedToCore(
-        task_buffer,
-        "task_buffer",
-        4096,
-        NULL,
-        2,
-        NULL,
-        1
-    );
-
-    xTaskCreatePinnedToCore(
-        task_ota,
-        "task_ota",
-        6144,
-        NULL,
-        1,
-        NULL,
-        1
+        NULL
     );
 }
