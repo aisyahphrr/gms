@@ -115,5 +115,3 @@ HTML/CSS/JS tertanam saat build menggunakan `EMBED_TXTFILES`. Mengubah UI membut
 ## 7. Verifikasi build
 
 Project disusun untuk ESP-IDF v6.0.2. **Belum dilakukan kompilasi silang aktual dengan `idf.py build` pada board pengguna**, sehingga jika muncul pesan `FAILED:` atau `error:` pertama, kirim 20-30 baris error tersebut untuk perbaikan. Jangan langsung menggunakan project sebagai firmware produksi.
-#   g m s  
- 
