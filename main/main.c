@@ -1,6 +1,6 @@
 /*
  * GMS INTERNAL - REAL HARDWARE
- * ESP32-S3 / ESP-IDF v6.0.2
+ * ESP32 4 MB / ESP-IDF v6.0.2
  *
  * Hardware:
  * ADS1115:
@@ -10,12 +10,12 @@
  *   A3 = Pressure
  *
  * I2C:
- *   SDA = GPIO8
- *   SCL = GPIO9
- *   Address = 0x48
+ *   SDA = GPIO21
+ *   SCL = GPIO22
+ *   Address = 0x49 or 0x48
  *
  * EWIG RS485:
- *   TX  = GPIO15
+ *   TX  = GPIO17
  *   RX  = GPIO16
  *   RTS = GPIO14
  *   Baudrate = 9600
@@ -79,15 +79,18 @@
    ===================================================== */
 
 #define I2C_PORT             I2C_NUM_0
-#define I2C_SDA_PIN          8
-#define I2C_SCL_PIN          9
-#define ADS1115_ADDR         0x48
+#define I2C_SDA_PIN          21
+#define I2C_SCL_PIN          22
+#define ADS1115_ADDR         0x49
+#ifndef GMS_FALLBACK_PASSWORD
+#define GMS_FALLBACK_PASSWORD ""
+#endif
 
 #define SHUNT_OHMS           56.0f
 #define ADC_AVERAGE          5
 
 #define MODBUS_UART          UART_NUM_1
-#define MODBUS_TX_PIN        15
+#define MODBUS_TX_PIN        17
 #define MODBUS_RX_PIN        16
 #define MODBUS_RTS_PIN       14
 #define MODBUS_BAUD          9600
@@ -137,6 +140,10 @@ static bool s_sntp_started = false;
 static i2c_master_dev_handle_t s_ads;
 
 static bool s_adc_ready = false;
+static i2c_master_dev_handle_t adc_devices[2];
+static const uint8_t adc_addresses[2] = {ADS1115_ADDR, 0x48};
+static int64_t adc_retry_us;
+static uint8_t adc_failures;
 static bool s_rs485_ready = false;
 
 static esp_netif_t *s_sta_netif;
@@ -303,6 +310,10 @@ static esp_err_t ads_one_conversion(
             return err;
         }
 
+        // OS changes during conversion. MUX, PGA, MODE and DR must match.
+        if ((status & 0x7FE0u) != (cfg & 0x7FE0u)) {
+            return ESP_ERR_INVALID_RESPONSE;
+        }
         if (status & 0x8000u) {
 
             uint16_t conv = 0;
@@ -343,12 +354,9 @@ static analog_value_t read_analog(
 
         int16_t sample = 0;
 
-        if (
-            ads_one_conversion(
-                channel,
-                &sample
-            ) == ESP_OK
-        ) {
+        esp_err_t err = ads_one_conversion(channel, &sample);
+        if (err == ESP_ERR_TIMEOUT) break;
+        if (err == ESP_OK) {
             sum += sample;
             count++;
         }
@@ -378,6 +386,132 @@ static analog_value_t read_analog(
    INITIALIZE ADS1115
    ===================================================== */
 
+#define OLED_ROWS 64
+#define OLED_OFFSET 0
+
+// GMS OLED 0x3C - use existing bus; never wait for the screen in task_sensor.
+#include "freertos/queue.h"
+bool gms_wifi_online(void);
+bool gms_mqtt2_online(void);
+typedef struct {
+    analog_value_t v[3];
+    float scaled[3];
+    uint8_t alarm[3];
+    bool test;
+    int64_t stamp;
+} oled_samples_t;
+static const char *sensor_alarm_text(uint8_t alarm);
+static QueueHandle_t oled_q;
+static i2c_master_dev_handle_t oled_dev;
+static const char oled_chars[]="0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ.- ";
+static const uint8_t oled_font[][5]={
+{62,81,73,69,62},{0,66,127,64,0},{66,97,81,73,70},{33,65,69,75,49},{24,20,18,127,16},
+{39,69,69,69,57},{60,74,73,73,48},{1,113,9,5,3},{54,73,73,73,54},{6,73,73,41,30},
+{126,9,9,9,126},{127,73,73,73,54},{62,65,65,65,34},{127,65,65,34,28},{127,73,73,73,65},
+{127,9,9,9,1},{62,65,73,73,122},{127,8,8,8,127},{0,65,127,65,0},{32,64,65,63,1},
+{127,8,20,34,65},{127,64,64,64,64},{127,2,12,2,127},{127,4,8,16,127},{62,65,65,65,62},
+{127,9,9,9,6},{62,65,81,33,94},{127,9,25,41,70},{70,73,73,73,49},{1,1,127,1,1},
+{63,64,64,64,63},{31,32,64,32,31},{63,64,56,64,63},{99,20,8,20,99},{7,8,112,8,7},
+{97,81,73,69,67},{0,96,96,0,0},{8,8,8,8,8},{0,0,0,0,0}};
+static esp_err_t oled_line(int page,const char *str){
+    uint8_t cmd[]={0,0xb0|page,OLED_OFFSET,0x10};
+    uint8_t buf[129]={0x40};
+    for(int i=0;i<21 && str[i];i++){
+        const char *p=strchr(oled_chars,str[i]);
+        if(str[i]=='m'){const uint8_t m[]={124,4,24,4,120};memcpy(buf+2+6*i,m,5);}
+        else if(p) memcpy(buf+2+6*i,oled_font[p-oled_chars],5);
+    }
+    esp_err_t e=i2c_master_transmit(oled_dev,cmd,sizeof cmd,80);
+    if(e!=ESP_OK)return e;
+    return i2c_master_transmit(oled_dev,buf,sizeof buf,80);
+}
+static void oled_task(void *arg){
+    (void)arg;
+    uint8_t init[]={0,0xae,0xd5,0x80,0xa8,OLED_ROWS-1,0xd3,0,0x40,
+#if OLED_OFFSET == 2
+        0xad,0x8b,
+#else
+        0x8d,0x14,0x20,2,
+#endif
+        0xa1,0xc8,0xda,OLED_ROWS==64?0x12:2,0x81,0x7f,0xd9,0xf1,0xdb,0x40,0xa4,0xa6};
+    esp_err_t e=i2c_master_transmit(oled_dev,init,sizeof init,80);
+    for(int j=0;j<OLED_ROWS/8 && e==ESP_OK;j++)
+        e=oled_line(j,j==0?"GMS INTERNAL":j==2?"OLED 0X3C OK":"");
+    uint8_t on[]={0,0xaf};
+    if(e==ESP_OK)e=i2c_master_transmit(oled_dev,on,sizeof on,80);
+    if(e==ESP_OK) ESP_LOGI("GMS_OLED","0x3C init sent");
+    const char *name[]={"SUHU ","LEVEL","PRESS"};
+    const char *units[]={"C","PCT","BAR"};
+    const char *titles[]={"1-4 ARUS","2-4 NILAI","3-4 JARINGAN","4-4 ALARM"};
+    oled_samples_t s={0};
+    int64_t start=esp_timer_get_time();
+    int last=-1;
+    while(e==ESP_OK){
+        vTaskDelay(pdMS_TO_TICKS(250));
+        oled_samples_t next;
+        bool changed=xQueueReceive(oled_q,&next,0)==pdTRUE;
+        if(changed)s=next;
+        int64_t now=esp_timer_get_time();
+        int pg=(int)(((now-start)/5000000LL)%4);
+        bool stale=!s.stamp || now-s.stamp>10000000LL;
+        if(last==pg && !changed && !stale && pg!=2)continue;
+        last=pg;
+        char line[4][48]={{0}};
+        snprintf(line[0],sizeof line[0],"%s%s",titles[pg],s.test?" TEST":"");
+        if(pg==2){
+            bool online=gms_wifi_online();
+            snprintf(line[1],48,"WIFI  %s",online?"ON":"OFF");
+            snprintf(line[2],48,"MQTT2 %s",gms_mqtt2_online()?"ON":"OFF");
+            esp_netif_ip_info_t ip={0};
+            if(online && s_sta_netif && esp_netif_get_ip_info(s_sta_netif,&ip)==ESP_OK)
+                snprintf(line[3],48,"IP " IPSTR,IP2STR(&ip.ip));
+            else snprintf(line[3],48,"IP --");
+        }else for(int i=0;i<3;i++){
+            char *out=line[i+1];
+            analog_value_t v=s.v[i];
+            if(stale || !v.ok || !isfinite(v.ma))
+                snprintf(out,48,"%s NO DATA",name[i]);
+            else if(v.raw==32767 || v.raw==-32768)
+                snprintf(out,48,"%s ADC LIMIT",name[i]);
+            else if(pg==0)
+                snprintf(out,48,"%s %6.3f mA %s",name[i],(double)v.ma,
+                    v.ma<=3.6f || v.ma>=21?"CHECK":v.ma<4 || v.ma>20?"NEAR":"OK");
+            else if(s.test)
+                snprintf(out,48,"%s TEST MODE",name[i]);
+            else if(pg==3){
+                snprintf(out,48,"%s %s",name[i],sensor_alarm_text(s.alarm[i]));
+                for(char *p=out;*p;p++)if(*p=='_')*p=' ';
+            }else if(s.alarm[i]>=1 && s.alarm[i]<=3 && isfinite(s.scaled[i]))
+                snprintf(out,48,"%s %.2f %s",name[i],(double)s.scaled[i],units[i]);
+            else snprintf(out,48,"%s --",name[i]);
+        }
+        for(int j=0;j<4 && e==ESP_OK;j++)e=oled_line(j*(OLED_ROWS/32),line[j]);
+        if(changed && pg==0 && e==ESP_OK)
+            ESP_LOGI("GMS_OLED","%s | %s | %s",line[1],line[2],line[3]);
+        if(pg==2 || stale)vTaskDelay(pdMS_TO_TICKS(500));
+    }
+    ESP_LOGW("GMS_OLED","Display stopped: %s",esp_err_to_name(e));
+    vTaskDelete(NULL);
+}
+static void oled_start(i2c_master_bus_handle_t bus){
+    if(i2c_master_probe(bus,0x3c,80)!=ESP_OK){ESP_LOGW("GMS_OLED","No ACK 0x3C");return;}
+    i2c_device_config_t cfg={.dev_addr_length=I2C_ADDR_BIT_LEN_7,.device_address=0x3c,.scl_speed_hz=100000};
+    if(i2c_master_bus_add_device(bus,&cfg,&oled_dev)!=ESP_OK){ESP_LOGW("GMS_OLED","Device add failed");return;}
+    oled_q=xQueueCreate(1,sizeof(oled_samples_t));
+    if(!oled_q || xTaskCreate(oled_task,"oled",4096,NULL,1,NULL)!=pdPASS){
+        if(oled_q)vQueueDelete(oled_q);
+        oled_q=NULL;
+        ESP_LOGW("GMS_OLED","No RAM for display");
+    }
+}
+static void oled_submit(analog_value_t t,analog_value_t l,analog_value_t p,
+                        const float *scaled,const uint8_t *alarm,bool test){
+    if(!oled_q)return;
+    oled_samples_t s={.v={t,l,p},.test=test,.stamp=esp_timer_get_time()};
+    memcpy(s.scaled,scaled,sizeof s.scaled);
+    memcpy(s.alarm,alarm,sizeof s.alarm);
+    xQueueOverwrite(oled_q,&s);
+}
 static void init_adc(void) {
 
     i2c_master_bus_config_t bus_config = {
@@ -405,47 +539,98 @@ static void init_adc(void) {
         return;
     }
 
-    i2c_device_config_t device_config = {
-        .dev_addr_length = I2C_ADDR_BIT_LEN_7,
-        .device_address = ADS1115_ADDR,
-        .scl_speed_hz = 100000
-    };
+    // ==========================================
+// I2C SCANNER - OLED & ADS1115
+// ==========================================
 
-    er = i2c_master_bus_add_device(
-        bus,
-        &device_config,
-        &s_ads
-    );
+ESP_LOGI(TAG, "========== I2C SCAN START ==========");
 
-    if (er != ESP_OK) {
-        ESP_LOGE(
-            TAG,
-            "ADS1115 add failed: %s",
-            esp_err_to_name(er)
-        );
-        return;
+int found = 0;
+
+for (uint8_t addr = 0x08; addr <= 0x77; addr++) {
+
+    esp_err_t scan_result =
+        i2c_master_probe(bus, addr, 100);
+
+    if (scan_result == ESP_OK) {
+
+        ESP_LOGI(TAG, "I2C DEVICE FOUND: 0x%02X", addr);
+
+        if (addr == 0x3C || addr == 0x3D) {
+            ESP_LOGI(TAG, "OLED ADDRESS FOUND!");
+        }
+
+        if (addr >= 0x48 && addr <= 0x4B) {
+            ESP_LOGI(TAG, "ADS1115 ADDRESS FOUND!");
+        }
+
+        found++;
+
+    } else if (scan_result == ESP_ERR_TIMEOUT) {
+
+        ESP_LOGE(TAG, "I2C BUS TIMEOUT at 0x%02X", addr);
+        break;
     }
+}
 
-    er = i2c_master_probe(
-        bus,
-        ADS1115_ADDR,
-        250
-    );
+ESP_LOGI(TAG, "I2C devices found: %d", found);
+ESP_LOGI(TAG, "========== I2C SCAN END ==========");
 
-    if (er != ESP_OK) {
-        ESP_LOGW(
-            TAG,
-            "ADS1115 not detected"
-        );
-        return;
+    oled_start(bus);
+    // Register each address once. Only task_sensor accesses these handles.
+    for (unsigned i = 0; i < 2; ++i) {
+        i2c_device_config_t cfg = {
+            .dev_addr_length = I2C_ADDR_BIT_LEN_7,
+            .device_address = adc_addresses[i],
+            .scl_speed_hz = 100000
+        };
+        er = i2c_master_bus_add_device(bus, &cfg, &adc_devices[i]);
+        if (er != ESP_OK) {
+            adc_devices[i] = NULL;
+            ESP_LOGE(TAG, "ADS add 0x%02X: %s", adc_addresses[i], esp_err_to_name(er));
+        }
     }
+}
 
-    s_adc_ready = true;
+// For a single ADS1115 on this bus. A register read alone cannot identify the chip.
+static void adc_try_connect(void) {
+    if (s_adc_ready || esp_timer_get_time() < adc_retry_us) return;
+    for (unsigned i = 0; i < 2; ++i) {
+        if (!adc_devices[i]) continue;
+        s_ads = adc_devices[i];
+        uint16_t cfg = 0;
+        int16_t sample = 0;
+        esp_err_t err = ads_reg_read(0x01, &cfg);
+        const char *stage = "config read";
+        if (err == ESP_OK) {
+            stage = "A0 conversion";
+            err = ads_one_conversion(0, &sample);
+        }
+        if (err == ESP_OK) {
+            s_adc_ready = true;
+            adc_failures = 0;
+            ESP_LOGI(TAG, "ADS1115 READY | ADDR=0x%02X | A0=TEMP A2=LEVEL A3=PRESSURE",
+                     adc_addresses[i]);
+            return;
+        }
+        ESP_LOGW(TAG, "ADS 0x%02X %s failed: %s",
+                 adc_addresses[i], stage, esp_err_to_name(err));
+        if (err == ESP_ERR_TIMEOUT) break;
+    }
+    s_ads = NULL;
+    adc_retry_us = esp_timer_get_time() + 3000000LL;
+}
 
-    ESP_LOGI(
-        TAG,
-        "ADS1115 READY | A0=TEMP A2=LEVEL A3=PRESSURE"
-    );
+static void adc_track_cycle(bool any_valid) {
+    if (!s_adc_ready) return;
+    if (any_valid) {
+        adc_failures = 0;
+    } else if (++adc_failures >= 3) {
+        ESP_LOGW(TAG, "ADS lost, retry in 3 seconds");
+        s_adc_ready = false;
+        s_ads = NULL;
+        adc_retry_us = esp_timer_get_time() + 3000000LL;
+    }
 }
 
 /* =====================================================
@@ -515,7 +700,7 @@ static void init_rs485(void) {
 
     ESP_LOGI(
         TAG,
-        "RS485 READY | TX15 RX16 RTS14"
+        "RS485 READY | TX17 RX16 RTS14"
     );
 }
 
@@ -913,13 +1098,13 @@ static void wifi_events(
         s_wifi_retry_count++;
         if (s_wifi_retry_count >= 3) {
             s_wifi_retry_count = 0;
-            s_wifi_using_fallback = !s_wifi_using_fallback;
+            s_wifi_using_fallback = (GMS_FALLBACK_PASSWORD[0] != 0) && !s_wifi_using_fallback;
             wifi_config_t new_cfg = {0};
 
             if (s_wifi_using_fallback) {
                 ESP_LOGW(TAG, "Mencoba alternatif Wi-Fi: masch.internal");
                 strncpy((char *)new_cfg.sta.ssid, "masch.internal", sizeof(new_cfg.sta.ssid) - 1);
-                strncpy((char *)new_cfg.sta.password, "jlsrbz20@3", sizeof(new_cfg.sta.password) - 1);
+                strncpy((char *)new_cfg.sta.password, GMS_FALLBACK_PASSWORD, sizeof(new_cfg.sta.password) - 1);
             } else {
                 const char *target_ssid = gms_settings.ssid[0] ? gms_settings.ssid : "aisyah";
                 ESP_LOGW(TAG, "Mencoba kembali Wi-Fi utama: %s", target_ssid);
@@ -2120,9 +2305,12 @@ static void task_sensor(void *arg) {
              xPortGetCoreID(), (int)uxTaskPriorityGet(NULL));
 
     for (;;) {
+        adc_try_connect();
         analog_value_t t = read_analog(0);
         analog_value_t l = read_analog(2);
         analog_value_t p = read_analog(3);
+
+        adc_track_cycle(t.ok || l.ok || p.ok);
 
         analog_value_t values[] = { t, l, p };
         float real_ma[GMS_SENSOR_COUNT];
@@ -2197,6 +2385,7 @@ static void task_sensor(void *arg) {
             print_sensor("SUHU", 0, t);
             print_sensor("LEVEL", 2, l);
             print_sensor("PRESSURE", 3, p);
+            oled_submit(t,l,p,scaled,alarm,test_act);
             if (test_act) {
                 ESP_LOGW(TAG, "BENCH SENSOR TEST channel=%s virtual %.3fmA REAL %.3fmA, %us left",
                          sensor_test_channel_name(test_ch),
