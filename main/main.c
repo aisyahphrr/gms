@@ -71,6 +71,7 @@
 
 #include "gms.h"
 #include "gms_ota.h"
+#include "gms_buffer.h"
 #include "esp_app_desc.h"
 #include "esp_ota_ops.h"
 
@@ -2101,8 +2102,8 @@ static void publish(const gms_measurement_t *s)
     get_stored_ota_ver(stored_ver, sizeof(stored_ver));
     const char *fw_ver = stored_ver[0] ? stored_ver : (desc ? desc->version : "1.0.0");
     json_add(json, sizeof(json), &used,
-             ",\"uptime_s\":%" PRIu32 ",\"buf_count\":0,\"reset_reason\":\"%s\",\"fw_ver\":\"%s\"",
-             uptime_s, get_reset_reason_str(), fw_ver);
+             ",\"uptime_s\":%" PRIu32 ",\"buf_count\":%" PRIu32 ",\"reset_reason\":\"%s\",\"fw_ver\":\"%s\"",
+             uptime_s, gms_buffer_count(), get_reset_reason_str(), fw_ver);
     json_add(json, sizeof(json), &used, "}");
     if (used >= sizeof(json)) {
         ESP_LOGE(TAG, "JSON buffer overflow prevented");
@@ -2140,8 +2141,8 @@ static void publish_mastify(const gms_measurement_t *s)
         json_add(json, sizeof(json), &used,
                  "%s\"%s\":%.3f", first ? "" : ",", ma_keys[i], s->ma[i]);
         first = false;
-        const char *status = s->ma[i] < 3.8f ? "FAULT_LOW" :
-                             s->ma[i] > 20.5f ? "FAULT_HIGH" : "OK";
+        const char *status = s->ma[i] <= 3.6f ? "FAULT_LOW" :
+                             s->ma[i] >= 21.0f ? "FAULT_HIGH" : "OK";
         json_add(json, sizeof(json), &used, ",\"%s\":\"%s\"", st_keys[i], status);
     }
     if (s->alarm[GMS_SENSOR_TEMP] >= 1 && s->alarm[GMS_SENSOR_TEMP] <= 3) {
@@ -2226,8 +2227,8 @@ static void publish_mastify(const gms_measurement_t *s)
     get_stored_ota_ver(stored_ver, sizeof(stored_ver));
     const char *fw_ver = stored_ver[0] ? stored_ver : (desc ? desc->version : "1.0.0");
     json_add(json, sizeof(json), &used,
-             ",\"uptime_s\":%" PRIu32 ",\"buf_count\":0,\"reset_reason\":\"%s\",\"fw_ver\":\"%s\"",
-             uptime_s, get_reset_reason_str(), fw_ver);
+             ",\"uptime_s\":%" PRIu32 ",\"buf_count\":%" PRIu32 ",\"reset_reason\":\"%s\",\"fw_ver\":\"%s\"",
+             uptime_s, gms_buffer_count(), get_reset_reason_str(), fw_ver);
     json_add(json, sizeof(json), &used, "}}");
     if (used >= sizeof(json)) {
         ESP_LOGE(TAG, "MASTIFY JSON overflow");
@@ -2486,16 +2487,89 @@ static void task_publish(void *arg) {
 }
 
 /*
- * Task Buffer (Prioritas 2, Core 1, Event-Driven)
- * Penyangga rekaman telemetri offline ke memori flash saat koneksi terputus.
+ * Konversi record biner 64 B menjadi payload JSON Mastify saat flush offline.
+ */
+static bool publish_buffered_record(const gms_buf_record_t *r) {
+    if (!r || !s_mqtt2_connected || !s_mqtt2_client) return false;
+    static const char *st_names[4] = {"OK", "FAULT_LOW", "FAULT_HIGH", "ADC_ERR"};
+    char json[512] = {0};
+    size_t used = 0;
+    json_add(json, sizeof(json), &used,
+             "{\"ts\":%" PRId64 ",\"values\":{"
+             "\"ai2_ma\":%.3f,\"ai2_st\":\"%s\","
+             "\"ai3_ma\":%.3f,\"ai3_st\":\"%s\","
+             "\"ai1_ma\":%.3f,\"ai1_st\":\"%s\","
+             "\"engine_temp_c\":%.3f,\"level_percent\":%.3f,\"oil_press_bar\":%.3f,"
+             "\"ewig_modbus_ok\":%s,\"uptime_s\":%" PRIu32 ","
+             "\"buf_count\":%" PRIu32 ",\"buf_replay\":true}}",
+             r->ts_ms,
+             r->ai_ma[0], st_names[r->ai_st[0] < 4 ? r->ai_st[0] : 3],
+             r->ai_ma[1], st_names[r->ai_st[1] < 4 ? r->ai_st[1] : 3],
+             r->ai_ma[2], st_names[r->ai_st[2] < 4 ? r->ai_st[2] : 3],
+             r->scaled[0], r->scaled[1], r->scaled[2],
+             r->ewig_ok ? "true" : "false",
+             r->uptime_s,
+             gms_buffer_count());
+    if (used >= sizeof(json)) return false;
+    return esp_mqtt_client_publish(s_mqtt2_client, GMS_TOPIC_TELEMETRY, json, 0, 1, 0) >= 0;
+}
+
+/*
+ * Task Buffer (Prioritas 2, Core 1)
+ * Penyangga rekaman telemetri biner 64 B ke partisi storage saat MQTT2 offline,
+ * dan flush FIFO ke Mastify saat koneksi pulih.
  */
 static void task_buffer(void *arg) {
     (void)arg;
-    ESP_LOGI(TAG, "task_buffer standby on Core %d (Prio %d)",
-             xPortGetCoreID(), (int)uxTaskPriorityGet(NULL));
+    ESP_LOGI(TAG, "task_buffer started on Core %d (Prio %d) | cap=%u mode=%s",
+             xPortGetCoreID(), (int)uxTaskPriorityGet(NULL),
+             (unsigned)gms_buffer_capacity(),
+             gms_buffer_get_overwrite() ? "OVERWRITE" : "STOP");
 
     for (;;) {
-        vTaskDelay(pdMS_TO_TICKS(5000));
+        if (!s_mqtt2_connected) {
+            struct timeval tv;
+            gettimeofday(&tv, NULL);
+            int64_t ms = (int64_t)tv.tv_sec * 1000 + tv.tv_usec / 1000;
+            gms_measurement_t s = {0};
+            gms_get_snapshot(&s);
+
+            bool any_adc_ok = s.adc_ok[0] || s.adc_ok[1] || s.adc_ok[2];
+            if (any_adc_ok && ms >= 1700000000000LL) {
+                gms_buf_record_t rec = {0};
+                rec.ts_ms = ms;
+                rec.uptime_s = (uint32_t)(esp_timer_get_time() / 1000000ULL);
+                rec.ewig_ok = s.ewig_ok ? 1u : 0u;
+                for (int i = 0; i < 3; ++i) {
+                    rec.ai_ma[i] = isfinite(s.ma[i]) ? s.ma[i] : 0.0f;
+                    rec.scaled[i] = isfinite(s.scaled[i]) ? s.scaled[i] : 0.0f;
+                    rec.alarm[i] = (uint8_t)s.alarm[i];
+                    if (!s.adc_ok[i] || !isfinite(s.ma[i])) {
+                        rec.ai_st[i] = 3;
+                    } else if (s.ma[i] <= 3.6f) {
+                        rec.ai_st[i] = 1;
+                    } else if (s.ma[i] >= 21.0f) {
+                        rec.ai_st[i] = 2;
+                    } else {
+                        rec.ai_st[i] = 0;
+                    }
+                }
+                gms_buffer_push(&rec);
+            }
+        } else if (gms_buffer_count() > 0) {
+            /* Kirim bertahap maks 5 record per siklus agar tidak membebani MQTT */
+            for (int n = 0; n < 5 && s_mqtt2_connected && gms_buffer_count() > 0; ++n) {
+                gms_buf_record_t rec;
+                if (gms_buffer_pop(&rec)) {
+                    publish_buffered_record(&rec);
+                    vTaskDelay(pdMS_TO_TICKS(150));
+                }
+            }
+        }
+
+        uint32_t interval_ms = (uint32_t)gms_settings.interval_s * 1000u;
+        if (interval_ms < 5000u) interval_ms = 5000u;
+        vTaskDelay(pdMS_TO_TICKS(interval_ms));
     }
 }
 
@@ -2526,6 +2600,10 @@ void app_main(void) {
     /* INITIALIZE CONFIGURATION */
 
     gms_store_init();
+
+    /* INITIALIZE OFFLINE RING BUFFER (PARTISI STORAGE) */
+
+    gms_buffer_init();
 
     /* INITIALIZE HARDWARE */
 

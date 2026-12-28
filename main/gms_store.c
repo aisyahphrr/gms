@@ -1230,7 +1230,7 @@ esp_err_t gms_tank_save_config(const gms_tank_config_t *next)
 
 bool gms_tank_measure(float current_ma, float *mm, float *percent, float *liters)
 {
-    if (!isfinite(current_ma) || current_ma < 3.8f || current_ma > 20.5f)
+    if (!isfinite(current_ma) || current_ma <= 3.6f || current_ma >= 21.0f)
         return false;
     gms_tank_config_t cfg;
     gms_tank_get_config(&cfg);
